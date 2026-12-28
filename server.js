@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url'
 
 const root = join(fileURLToPath(new URL('.', import.meta.url)), 'dist')
 const port = process.env.PORT || 3000
-const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash'
+const fallbackModels = [
+  process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash',
+].filter((v, i, a) => v && a.indexOf(v) === i)
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.woff2': 'font/woff2' }
 
 const transcribePrompt = `이 이미지는 영어 단어책의 한 페이지입니다.
@@ -47,17 +51,38 @@ function send(res, status, body, headers = {}) {
 }
 
 async function gemini(key, parts) {
-  const upstream = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({
-      contents: [{ parts }],
-      generationConfig: { temperature: 0 },
-    }),
-  })
-  const data = await upstream.json()
-  if (!upstream.ok) throw new Error(data?.error?.message || 'Gemini 요청이 실패했어요.')
-  return (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').replace(/```[a-z]*\n?/gi, '').trim()
+  let lastErr = null
+  for (const m of fallbackModels) {
+    try {
+      const upstream = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        signal: AbortSignal.timeout(15000),
+        body: JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: { temperature: 0 },
+        }),
+      })
+      const data = await upstream.json()
+      if (!upstream.ok) {
+        const msg = data?.error?.message || `Gemini HTTP ${upstream.status}`
+        if (upstream.status === 503 || upstream.status === 429 || upstream.status === 404) {
+          lastErr = new Error(msg)
+          continue
+        }
+        throw new Error(msg)
+      }
+      const outParts = data.candidates?.[0]?.content?.parts || []
+      const cleanParts = outParts.filter((p) => !p.thought)
+      const useParts = cleanParts.length ? cleanParts : outParts
+      return useParts.map((p) => p.text || '').join('').replace(/```[a-z]*\n?/gi, '').trim()
+    } catch (err) {
+      lastErr = err
+      if (err.name === 'TimeoutError' || err.name === 'AbortError') continue
+      throw err
+    }
+  }
+  throw lastErr || new Error('Gemini 요청이 실패했어요.')
 }
 
 async function handleOcr(req, res) {
